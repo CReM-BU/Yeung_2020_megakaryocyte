@@ -1,0 +1,362 @@
+---
+title: "Analysis 10X dataset"
+output: 
+  html_document:
+    fig_caption: yes
+    toc: true
+    toc_float: true
+    toc_collapsed: true
+    toc_depth: 3
+    number_sections: true
+    theme: cerulean
+editor_options: 
+  chunk_output_type: console
+params:
+  prefix: "Fetal-Liver"
+  resDEG: "res.0.5"
+  percent.mito: 0.10
+  matrix_dir: "results/per_sample/mtx/Fetal-Liver"
+  cc_genes: "metadata/regev_lab_cell_cycle_genes.txt"
+  out_dir: "results/per_sample"
+---
+
+<!--
+Per-sample analysis of the fetal libraries (Fetal-Liver, Fetal-Lung), as run in May 2019.
+
+This notebook uses the Seurat 2 API and was run with Seurat 2.3.4 (see
+env/environment_seurat2.yml). Its `res.0.25` clusters define the fetal megakaryocyte
+populations of the paper. Seurat 3 or later cannot run it. Apart from paths, the input
+format and removed comments it is the original notebook; it has not been re-run in this
+repository. The clusters it produced are recorded in metadata/cell_annotations.tsv.gz.
+
+Seurat 2.3.4 does not read Cell Ranger 3 h5 files, so the GEO h5 file is first converted
+to a matrix folder (matrix.mtx, genes.tsv, barcodes.tsv) with h5_to_mtx.R.
+
+Rendered once per sample by run_per_sample.sh with
+  prefix = "Fetal-Liver" | "Fetal-Lung", resDEG = "res.0.5", percent.mito = 0.10
+-->
+
+```{r setup, include=FALSE, cache=FALSE}
+# paths are relative to the repository root (run_per_sample.sh renders with knit_root_dir = the repository root)
+master_path <- file.path(normalizePath(params$out_dir, mustWork = FALSE), "")
+prefix <- params$prefix
+calculations_path <- paste0(master_path, prefix, "/")
+plots_path <- file.path(calculations_path, "plots/")
+rds_path <- file.path(calculations_path, "rds/")
+cache_path <- file.path(calculations_path, "cache/") # it must end in a slash
+dir.create(rds_path, recursive = T)
+dir.create(plots_path, recursive = T)
+
+knitr::opts_chunk$set(echo = FALSE, message = FALSE,error = FALSE,warning = FALSE, cache = TRUE, cache.path = cache_path, fig.width=9,fig.height=7, autodep=TRUE, collapse = FALSE, fig.path = plots_path, fig.keep = "all", comment = "##", dev = c("png", "pdf"), cache.lazy = FALSE)
+options(tibble.print_max = 150)
+
+require(tidyverse)
+require(Seurat)
+library(Matrix)
+library(matrixStats) #rowVars
+library("magrittr")
+library("dplyr")
+library("RColorBrewer")
+library(kableExtra)
+library(data.table) # getting counts
+library(knitr)
+```
+
+
+```{r load_objects, eval=FALSE}
+sc.pre <- readRDS(paste0(rds_path, "sc.prefilt.Rds"))
+sc <- readRDS(paste0(rds_path, "sc.Rds"))
+```
+
+
+# QC filtering
+
+```{r load_sc_qc, fig.height=4}
+sparse.mat <-  Read10X(params$matrix_dir)
+sc.pre <- CreateSeuratObject(raw.data = sparse.mat, min.cells = 5, min.genes = 0, is.expr = 0, do.scale = F, do.center = F, project = "sc")
+cat("UMI counts per cell")
+summary(apply(sc.pre@raw.data, 2, sum))
+cat("UMI counts per gene")
+summary(apply(sc.pre@raw.data, 1, sum))
+mito.genes <- grep("^mt-", rownames(sc.pre@data), value = T)
+percent.mito <- Matrix::colSums(sc.pre@data[mito.genes, ])/Matrix::colSums(sc.pre@data) # pre-normalization
+sc.pre <- AddMetaData(sc.pre, percent.mito, "percent.mito")
+saveRDS(sc.pre, paste0(rds_path, "sc.prefilt.Rds"))
+cat("Before filtering")
+VlnPlot(sc.pre, c("nGene", "nUMI", "percent.mito"), group.by = "orig.ident", nCol=3, do.return = T, point.size.use = 0.2)
+ggsave(paste0(plots_path, "vln.qc.pre.pdf"))
+sc.pre
+quantile.threshold <- (100 - (dim(sc.pre@raw.data)[2]/1000)) / 100
+nGene.upper <- quantile(sc.pre@meta.data$nGene, probs = quantile.threshold)
+nUMI.upper <- quantile(sc.pre@meta.data$nUMI, probs = quantile.threshold)
+# nGene.upper <- 3500
+# nUMI.upper <- 15000
+cat("Doublet nGene threshold: ", nGene.upper)
+cat("Doublet nUMI threshold: ", nUMI.upper)
+keep.cells <- sc.pre@meta.data %>% rownames_to_column() %>% dplyr::filter(nGene < nGene.upper & nGene > 500 & nUMI < nUMI.upper & percent.mito < params$percent.mito) %>% pull(rowname)
+sc <- SubsetData(sc.pre, cells.use = keep.cells) # library specific filter
+saveRDS(keep.cells, paste0(rds_path, "keep.cells.Rds"))
+
+cat("After filtering doublets and degraded cells")
+VlnPlot(sc, c("nGene", "nUMI", "percent.mito"), group.by = "orig.ident", nCol=3, do.return = T, point.size.use = 0.2)
+ggsave(paste0(plots_path, "vln.qc.after.pdf"))
+
+sc
+```
+
+
+```{r interesting_genes}
+meg.shifted.hspc <- c("Cd34","Vwf","Itga2b")
+meg.erythoid.prog <- c("Cd34","Cd38","Kit")
+meg.blast <- c("Itgb3","Cd9","Mill2","Slamf1","Fli1","Flii")
+meg.mature <- c("Gp1ba","Vwf","Pf4","Gp6", "Gp9")
+canonical.blood.markers <- c("Cd34","Kit","Ly6a","Cd4","Cd8a","Cd19","Cd14","Cd33","Enpp3","Fcgr3","Fcgr4","Mme","Itgax","Il3ra","Ncam1")
+
+interesting_genes <- unique(c(meg.shifted.hspc, meg.erythoid.prog, meg.blast, meg.mature, canonical.blood.markers))
+
+cat("Pre-selected genes: ", interesting_genes)
+interesting_genes <- interesting_genes[interesting_genes %in% rownames(sc@data)]
+cat("Pre-selected genes expressed in current dataset: ", interesting_genes)
+```
+
+# Dimensionality reduction
+
+Single-cell RNAseq data is noisy, so we perform our PCA using only those genes that exhibit higher variance than those at similar expression levels. Those genes have biological variability across cells in addition to their technical variability. 
+
+The idea was developed in Macosko et al.:
+
+https://www.cell.com/abstract/S0092-8674(15)00549-8
+
+Regressing out the confounding effect of cell degradation (by modeling the mitochondrial percentage as a latent variable).
+
+
+
+```{r dim_red_pca}
+
+sc <- NormalizeData(sc)
+sc <- ScaleData(sc, vars.to.regress="percent.mito", display.progress = F, do.par = T)
+sc <- FindVariableGenes(sc,
+                          mean.function = ExpMean,
+                          dispersion.function = LogVMR,
+                          x.low.cutoff = 0.01, x.high.cutoff = 8,
+                          y.cutoff = 1, do.contour = F)
+
+cat("Variable gene selection: ", length(sc@var.genes))
+# 
+sc <- RunPCA(sc,
+  pc.genes = sc@var.genes,
+  do.print = F, pcs.print = 1:5,
+  genes.print = 5)
+sc <- ProjectPCA(sc, do.center = T, replace.pc = T, do.print=F)
+
+PCElbowPlot(sc)
+# ggsave(paste0(plots_path, "elbow.pdf"))
+sc <- SetAllIdent(sc, id = "orig.ident")
+PCAPlot(sc, 1, 2)
+#ggsave(paste0(plots_path, "PCA.pdf"))
+```
+
+These are the genes driving the first 9 principal components
+
+```{r dim_heatmap, fig.height=11}
+DimHeatmap(sc, reduction.type = "pca", cells.use = 500, 
+    dim.use = 1:9, do.balanced = TRUE)
+```
+
+
+# Clustering Louvain method
+
+Use Louvain algorithm for community detection.
+
+Number of cells per cluster at different clustering resolutions:
+
+```{r cluster, eval=TRUE}
+sc <- FindClusters(sc, reduction.type = "pca", resolution = seq(0.25, 1.5, 0.25), prune.SNN = 1/15, save.SNN = T, force.recalc = T, print.output=F) %>% invisible
+
+table(sc@meta.data$res.1.5)
+table(sc@meta.data$res.1.25)
+table(sc@meta.data$res.0.75)
+table(sc@meta.data$res.0.5)
+table(sc@meta.data$res.0.25)
+# table(sc@meta.data$orig.ident)
+```
+
+
+```{r dim_red_tsne, eval=TRUE, results = "hide"}
+sc <- RunTSNE(sc, reduction.use = "pca", method="FIt-SNE",
+                 dims.use = 1:15, do.fast = T,
+                 add.iter = 0, perplexity = 30)
+sc <- RunUMAP(sc, reduction.use = "pca", dims.use = 1:15)
+```
+
+# Cell-cycle stage classification
+
+Score G1, G2/M and S signatures in each cell.
+
+Classify phase based on that score.
+
+```{r CC_regression, eval=TRUE}
+cc.genes <- readLines(con = params$cc_genes)
+s.genes <- cc.genes[1:43]
+g2m.genes <- cc.genes[44:97]
+sc <- CellCycleScoring(sc, s.genes = s.genes, g2m.genes = g2m.genes,
+                       set.ident = TRUE)
+
+grouping <- "Phase"; DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T)
+
+kable(table(sc@meta.data$Phase, sc@meta.data$res.0.25), caption="Cell cycle stage classification per cluster") %>%   kable_styling() %>%   scroll_box(width = "100%", height = "200px")
+```
+
+# Molecular Signatures scoring
+
+Compute enrichment for molecular signatures using method from Tirosh et al, Science (2016)
+
+```{r mol_sig_score, fig.height=11}
+msig <- list(meg.shifted.hspc, meg.erythoid.prog, meg.blast, meg.mature)
+
+names(msig) <- c("meg.shifted.hspc", "meg.erythoid.prog", "meg.blast", "meg.mature")
+# # names(msig) <- sapply(msig, `[[`, 1)  # subset the first vector element and set it as the list element name
+# # names(y) <- sapply(y, function(x) x[[1]]) # same as above
+# #y <- lapply(y, function(x) x[-1]) # same as above
+sc <- AddModuleScore(sc, genes.list = msig, enrich.name = names(msig))     
+
+```
+
+# UMAP clusters
+
+```{r facetted_louvain_clusters_UMAP, fig.height=6}
+library(gridExtra)
+
+grouping <- "res.0.25"; p1 <- DimPlot(sc, reduction.use = "umap", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.0.5"; p2 <-  DimPlot(sc, reduction.use = "umap", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.0.75"; p3 <- DimPlot(sc, reduction.use = "umap", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.1"; p4 <- DimPlot(sc, reduction.use = "umap", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.1.25"; p5 <-  DimPlot(sc, reduction.use = "umap", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.1.5"; p6 <-  DimPlot(sc, reduction.use = "umap", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+
+grid.arrange(p1, p2, p3, p4, p5, p6, ncol=3)
+
+```
+
+# tSNE clusters
+
+```{r facetted_louvain_clusters_tSNE, fig.height=6}
+library(gridExtra)
+
+grouping <- "res.0.25"; p1 <- DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.0.5"; p2 <-  DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.0.75"; p3 <- DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.1"; p4 <- DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.1.25"; p5 <-  DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+grouping <- "res.1.5"; p6 <-  DimPlot(sc, reduction.use = "tsne", group.by =  grouping, plot.title= grouping, pt.size = 2, no.axes=T, do.return = T, vector.friendly = T)
+
+grid.arrange(p1, p2, p3, p4, p5, p6, ncol=3)
+
+```
+
+# UMAP pre-selected features
+
+```{r pre_selected_marker_genes_UMAP,  fig.height=18}
+interesting_feats <- c("nUMI", "nGene", "percent.mito", paste0("PC", 1:10), paste0(names(msig), 1:length(msig)), interesting_genes)
+FeaturePlot(sc, features.plot = interesting_feats, cols.use = c("#f0f0f0", brewer.pal(9,"OrRd")), pt.size = 1, use.imputed = F, no.axes=TRUE, reduction.use = "umap")
+```
+
+# tSNE pre-selected features
+
+```{r pre_selected_marker_genes,  fig.height=18}
+interesting_feats <- c("nUMI", "nGene", "percent.mito", paste0("PC", 1:10), paste0(names(msig), 1:length(msig)), interesting_genes)
+FeaturePlot(sc, features.plot = interesting_feats, cols.use = c("#f0f0f0", brewer.pal(9,"OrRd")), pt.size = 1, use.imputed = F, no.axes=TRUE, reduction.use = "tsne")
+# #f0f0f0 grey light
+# #d9d9d9 grey a bit darker
+```
+
+# Differential expression
+
+Differential expression model: MAST, Finak et al.: 
+https://genomebiology.biomedcentral.com/articles/10.1186/s13059-015-0844-5 
+
+For a recent comparison on the performance of different methods for single-cell differential expression, see:
+https://www.nature.com/articles/nmeth.4612
+
+ 
+```{r use_seurat, eval=TRUE, fig.height=15}
+# try with general clusters
+library(scater)
+library(MAST)
+fmas <- function(sc, res) {
+    sc <- SetAllIdent(sc, id = res)
+    file_out <- paste0(calculations_path, res, ".DEG.clusterMarkers.xlsx")
+    seurat.markers <- FindAllMarkers(sc, test.use = "MAST", 
+                                     only.pos = T,
+                                     logfc.threshold = 0.25, do.print = F)
+    seurat.markers.summary <- as.data.frame(seurat.markers %>% group_by(cluster) %>% dplyr::filter(p_val_adj < 0.05) %>% top_n(20, abs(avg_logFC)))
+    openxlsx::write.xlsx(seurat.markers, file_out, zoom = 100, asTable = TRUE, tableStyle = "none", rowNames = F)
+    return(list(all = seurat.markers, top = seurat.markers.summary))
+}
+resDEG <- params$resDEG
+sc.markers.mas.res <- fmas(sc, resDEG)
+saveRDS(sc.markers.mas.res, paste0(rds_path, "sc.markers.mas.", resDEG, ".Rds"))
+```
+
+Table of top 20 DEG per cluster
+
+```{r}
+sc.markers.mas.res[[2]] %>% dplyr::mutate(cluster = cell_spec(
+    cluster, color = "white", bold = T,
+    background = spec_color(as.numeric(factor(cluster)), end = 0.9, direction = -1)
+  )) %>% kable(escape = F, caption=paste0("Top DEG for clusters at ", resDEG )) %>%   kable_styling() %>%   scroll_box(width = "100%", height = "600px")
+```
+
+
+# Heatmap of DEG
+
+Heatmap of top 20 DEG per cluster
+
+```{r heatmap_DEG, fig.height=15}
+sc <- SetIdent(sc, ident.use = sc@meta.data[,resDEG])
+
+DoHeatmap(sc, genes.use = sc.markers.mas.res[[2]]$gene, col.low = "#0000EE", col.mid = "#FFFFFF", col.high = "#8B1A1A", slim.col.label = TRUE, remove.key = F, group.label.rot=T)
+```
+
+```{r eval= FALSE}
+experiment.aggregate <- BuildClusterTree(
+  experiment.aggregate,
+  pcs.use = use.pcs,
+  do.reorder = F,
+  reorder.numeric = F,
+  do.plot=F)
+PlotClusterTree(experiment.aggregate)
+ColorTSNESplit(experiment.aggregate, node = 30)
+
+```
+
+# UMAP of DEG
+
+```{r feat_DEG_UMAP, fig.height=50}
+FeaturePlot(sc, reduction.use = "umap", features.plot = sc.markers.mas.res[[2]]$gene, cols.use = c("#f0f0f0", brewer.pal(9,"OrRd")), pt.size = 1, use.imputed = F,no.axes=TRUE)
+```
+
+# tSNE of DEG
+
+```{r feat_DEG_tSNE, fig.height=50}
+FeaturePlot(sc, reduction.use = "tsne", features.plot = sc.markers.mas.res[[2]]$gene, cols.use = c("#f0f0f0", brewer.pal(9,"OrRd")), pt.size = 1, use.imputed = F,no.axes=TRUE)
+```
+
+
+```{r save_object}
+saveRDS(sc, paste0(rds_path, "sc.Rds"))
+```
+
+
+```{r export_spring, eval=TRUE}
+export.data <- sc@data
+export.genes <- rownames(sc@data)
+write.table(as.matrix(export.data), gzfile(paste0(calculations_path, "spring.data.tsv.gz")), sep = "\t", quote = F, col.names = T, row.names = T )
+write.table(export.genes, paste0(calculations_path, "spring.genes.tsv"), sep = "\t", quote = F, col.names = F, row.names = F )
+meta.subset <- sc@meta.data[,c("Phase", "res.0.25", "res.0.5", "res.0.75", "res.1")]
+groupings <- t(meta.subset) # select metadata
+meta.continuous <- sc@meta.data[, paste0(names(msig), 1:length(msig))]
+custom.color.tracks <- t(meta.continuous)
+write.table(custom.color.tracks, paste0(calculations_path, "spring.custom.color.tracks.csv"), sep = ",", quote = F, col.names = F, row.names = T )
+write.table(groupings, paste0(calculations_path, "spring.groupings.csv"), sep = ",", quote = F, col.names = F, row.names = T )
+```

@@ -1,0 +1,18 @@
+# Seurat 2 environment: code/01_per_sample/fetal_seurat2.Rmd only.
+#   conda env create -p <prefix> -f env/environment_seurat2.yml
+name: yeung2020_seurat2
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - r-base=3.5
+  - r-seurat=2.3.4
+  - bioconductor-mast
+  - r-hdf5r
+  - r-tidyverse
+  - r-openxlsx
+  - r-rmarkdown
+  - r-kableextra
+  - r-data.table
+  - umap-learn       # RunUMAP in Seurat 2 calls the Python implementation
